@@ -15,7 +15,11 @@ import re
 import shutil
 import sys
 
+import warnings
+
 import pandas as pd
+
+warnings.filterwarnings("ignore")
 
 origem, destino = sys.argv[1], sys.argv[2]
 os.makedirs(destino, exist_ok=True)
