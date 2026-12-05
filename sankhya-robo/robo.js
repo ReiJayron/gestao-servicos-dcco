@@ -316,10 +316,15 @@ async function aplicarFiltros(rel, ini, fim) {
   await preencherData(f, 0, ini); await preencherData(f, 1, fim);
   for (const [re, cods] of CFG.secoes()) await marcarSecao(f, re, cods);
   await print(rel, 'filtros-preenchidos');
+  const anterior = await acharContador(rel);
   console.log('[relatório] clicando Atualizar', new Date().toISOString());
   await f.getByRole('button', { name: /atualizar/i }).click();
-  // espera a grade antiga sumir (senão exporta o resultado do filtro anterior)
-  for (let i = 0; i < 30 && (await acharContador(rel)); i++) await rel.waitForTimeout(1000);
+  // espera a grade antiga sumir ou o total mudar (senão exporta o resultado do filtro anterior)
+  for (let i = 0; i < 30 && anterior; i++) {
+    const c = await acharContador(rel);
+    if (!c || c.total !== anterior.total) break;
+    await rel.waitForTimeout(1000);
+  }
   await rel.waitForLoadState('networkidle', { timeout: 120000 }).catch(() => {});
   await rel.waitForTimeout(15000);
   // espera sumir o "Carregando..." (relatórios grandes demoram), até 15 min
