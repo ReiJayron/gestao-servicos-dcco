@@ -375,9 +375,12 @@ async function exportarPlanilha(rel, ini) {
   };
   ctx.on('response', logResp);
   let item = null;
-  for (const fr of rel.frames()) {
-    const l = fr.getByText(/exportar como planilha/i).first();
-    if (await l.count().catch(() => 0)) { item = l; break; }
+  for (const re of [/exportar para planilha \(xlsx\)/i, /exportar (como|para) planilha/i]) {
+    for (const fr of rel.frames()) {
+      const l = fr.getByText(re).first();
+      if (await l.isVisible().catch(() => false)) { item = l; break; }
+    }
+    if (item) break;
   }
   if (!item) throw new Error('Opção "Exportar como planilha" não encontrada.');
   await item.click();
