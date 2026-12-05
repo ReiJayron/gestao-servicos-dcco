@@ -318,6 +318,8 @@ async function aplicarFiltros(rel, ini, fim) {
   await print(rel, 'filtros-preenchidos');
   console.log('[relatório] clicando Atualizar', new Date().toISOString());
   await f.getByRole('button', { name: /atualizar/i }).click();
+  // espera a grade antiga sumir (senão exporta o resultado do filtro anterior)
+  for (let i = 0; i < 30 && (await acharContador(rel)); i++) await rel.waitForTimeout(1000);
   await rel.waitForLoadState('networkidle', { timeout: 120000 }).catch(() => {});
   await rel.waitForTimeout(15000);
   // espera sumir o "Carregando..." (relatórios grandes demoram), até 15 min
@@ -420,13 +422,16 @@ function mesesDesde(anoIni, mesIni) {
 
 async function historico(page, desde) {
   const [mIni, aIni] = (desde || '01/2024').split('/').map(Number);
+  const t = Date.now();
   await login(page);
   const rel = await abrirPelaPesquisa(page, RELATORIO);
+  marcarTempo('login + abrir relatório', t);
   const meses = mesesDesde(aIni, mIni);
   for (const [ini, fim] of meses) {
     const [, mm, aaaa] = ini.split('/');
     const arq = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}.xls`);
     if (fs.existsSync(arq) && !process.env.REFAZER) { console.log('[pula]', arq); continue; }
+    const tm = Date.now();
     for (let tent = 1; tent <= 2; tent++) {
       try {
         console.log(`[mês] ${ini} a ${fim} (tentativa ${tent})`);
@@ -435,7 +440,16 @@ async function historico(page, desde) {
         break;
       } catch (e) { console.log('[falha]', ini, e.message); if (tent === 2) throw e; }
     }
+    marcarTempo(`mês ${mm}/${aaaa}`, tm);
   }
+}
+
+const T0 = Date.now();
+const TEMPOS = [];
+function marcarTempo(rotulo, desde) {
+  const seg = Math.round((Date.now() - desde) / 1000);
+  TEMPOS.push([rotulo, seg]);
+  console.log(`[tempo] ${rotulo}: ${seg}s`);
 }
 
 (async () => {
@@ -452,14 +466,17 @@ async function historico(page, desde) {
       CFG = RELATORIOS.estoque;
       const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
       const ini = process.argv[3] || '01/01/2018', fim = process.argv[4] || hoje;
+      let t = Date.now();
       await login(page);
       const rel = await abrirPelaPesquisa(page, CFG.nome);
+      marcarTempo('login + abrir relatório', t);
       const falhas = [];
       for (const emp of EMPRESAS) {
         const base = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}`);
         if ((fs.existsSync(base + '.xlsx') || fs.existsSync(base + '.xls')) && !process.env.REFAZER) { console.log('[pula]', base); continue; }
         EMPRESAS_ATUAIS = [emp];
         let ok = false;
+        const te = Date.now();
         for (let tent = 1; tent <= 2 && !ok; tent++) {
           try {
             console.log(`[empresa] ${emp} (${ini} a ${fim}) tentativa ${tent}`);
@@ -469,6 +486,7 @@ async function historico(page, desde) {
           } catch (e) { console.log('[falha]', emp, e.message); if (rel.isClosed()) throw e; }
         }
         if (!ok) falhas.push(emp);
+        marcarTempo(`empresa ${emp}`, te);
       }
       if (falhas.length) { console.log('[falhas] empresas:', falhas.join(',')); process.exitCode = 2; }
     } else if (comando === 'historico') {
@@ -492,5 +510,6 @@ async function historico(page, desde) {
     const video = page.video();
     if (video) console.log('[video]', await video.path().catch(() => '?'));
     await browser.close();
+    marcarTempo('TOTAL', T0);
   }
 })();
