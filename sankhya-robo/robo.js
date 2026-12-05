@@ -6,6 +6,7 @@
 //   node robo.js login        -> faz login e tira prints (passo a passo)
 //   node robo.js abrir "<nome>" -> login + abre a tela pelo Pesquisar e lista os filtros
 //   node robo.js mes 01/11/2026 30/11/2026 -> aplica filtros (empresas, CRs) e gera o relatório do período
+//   node robo.js historico [MM/AAAA] -> baixa mês a mês desde MM/AAAA (padrão 01/2024) até o mês atual
 //   node robo.js explorar [termo] -> login + pesquisa o termo e abre o Menu do Sistema (prints e vídeo)
 const { chromium } = require('playwright');
 const fs = require('fs');
@@ -41,7 +42,7 @@ async function abrirNavegador() {
     locale: 'pt-BR',
     timezoneId: 'America/Sao_Paulo',
     acceptDownloads: true,
-    recordVideo: { dir: PASTA_VIDEOS, size: { width: 1366, height: 800 } },
+    ...(process.env.SEM_VIDEO ? {} : { recordVideo: { dir: PASTA_VIDEOS, size: { width: 1366, height: 800 } } }),
   });
   const page = await context.newPage();
   if (process.env.DEBUG) {
@@ -287,6 +288,8 @@ async function preencherData(f, idx, valor) {
 
 async function aplicarFiltros(rel, ini, fim) {
   const f = frameFiltros(rel);
+  const painelAberto = await f.getByRole('button', { name: /atualizar/i }).isVisible().catch(() => false);
+  if (!painelAberto) { await rel.mouse.click(10, 400); await rel.waitForTimeout(3000); }
   // datas: campos com dd/mm/aaaa (início e fim do período)
   await preencherData(f, 0, ini); await preencherData(f, 1, fim);
   await marcarSecao(f, /Empresa/, EMPRESAS);
@@ -299,13 +302,7 @@ async function aplicarFiltros(rel, ini, fim) {
   await print(rel, 'relatorio-gerado');
 }
 
-async function relatorioMes(page, ini, fim) {
-  await login(page);
-  const rel = await abrirPelaPesquisa(page, RELATORIO);
-  await aplicarFiltros(rel, ini, fim);
-  // Mostra as opções do botão de impressão/exportação (seta ao lado da impressora)
-  const f = frameFiltros(rel);
-  const antes = new Set(await textoVisivel(rel));
+async function exportarPlanilha(rel, ini) {
   await rel.mouse.click(1292, 100); // seta ▾ ao lado do botão de impressora
   await rel.waitForTimeout(2500);
   await print(rel, 'menu-exportar');
@@ -315,7 +312,7 @@ async function relatorioMes(page, ini, fim) {
     const t = setTimeout(() => reject(new Error('Download da planilha não chegou em 120s')), 120000);
     const ouvir = pg => pg.on('download', d => { clearTimeout(t); resolve(d); });
     ctx.pages().forEach(ouvir);
-    ctx.on('page', pg => { console.log('[export] janela nova:', pg.url().slice(0, 120)); ouvir(pg); });
+    ctx.once('page', pg => { console.log('[export] janela nova:', pg.url().slice(0, 120)); ouvir(pg); });
   });
   const logResp = r => {
     const h = r.headers();
@@ -337,7 +334,48 @@ async function relatorioMes(page, ini, fim) {
   const destino = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}${path.extname(d.suggestedFilename()) || '.xls'}`);
   await d.saveAs(destino);
   console.log('[download]', destino, '(original:', d.suggestedFilename() + ')');
+  ctx.off('response', logResp);
+  for (const pg of ctx.pages()) if (/visualizadorArquivos/.test(pg.url())) await pg.close().catch(() => {});
+  return destino;
+}
+
+async function relatorioMes(page, ini, fim) {
+  await login(page);
+  const rel = await abrirPelaPesquisa(page, RELATORIO);
+  await aplicarFiltros(rel, ini, fim);
+  await exportarPlanilha(rel, ini);
   return rel;
+}
+
+function mesesDesde(anoIni, mesIni) {
+  const hoje = new Date();
+  const lista = [];
+  for (let a = anoIni, m = mesIni; a < hoje.getFullYear() || (a === hoje.getFullYear() && m <= hoje.getMonth() + 1); m === 12 ? (a++, m = 1) : m++) {
+    const ult = new Date(a, m, 0).getDate();
+    const p2 = n => String(n).padStart(2, '0');
+    lista.push([`01/${p2(m)}/${a}`, `${p2(ult)}/${p2(m)}/${a}`]);
+  }
+  return lista;
+}
+
+async function historico(page, desde) {
+  const [mIni, aIni] = (desde || '01/2024').split('/').map(Number);
+  await login(page);
+  const rel = await abrirPelaPesquisa(page, RELATORIO);
+  const meses = mesesDesde(aIni, mIni);
+  for (const [ini, fim] of meses) {
+    const [, mm, aaaa] = ini.split('/');
+    const arq = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}.xls`);
+    if (fs.existsSync(arq) && !process.env.REFAZER) { console.log('[pula]', arq); continue; }
+    for (let tent = 1; tent <= 2; tent++) {
+      try {
+        console.log(`[mês] ${ini} a ${fim} (tentativa ${tent})`);
+        await aplicarFiltros(rel, ini, fim);
+        await exportarPlanilha(rel, ini);
+        break;
+      } catch (e) { console.log('[falha]', ini, e.message); if (tent === 2) throw e; }
+    }
+  }
 }
 
 (async () => {
@@ -350,6 +388,8 @@ async function relatorioMes(page, ini, fim) {
   try {
     if (comando === 'login') {
       await login(page);
+    } else if (comando === 'historico') {
+      await historico(page, process.argv[3]);
     } else if (comando === 'mes') {
       await relatorioMes(page, process.argv[3] || '01/11/2026', process.argv[4] || '30/11/2026');
     } else if (comando === 'abrir') {
