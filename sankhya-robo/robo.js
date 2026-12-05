@@ -255,10 +255,11 @@ const RELATORIOS = {
   },
   estoque: {
     nome: 'Posição de Estoque', prefixo: 'posicao-estoque',
-    secoes: () => [[/Empresa/, EMPRESAS]],
+    secoes: () => [[/Empresa/, EMPRESAS_ATUAIS || EMPRESAS]],
   },
 };
 let CFG = RELATORIOS.clientes;
+let EMPRESAS_ATUAIS = null;
 const RELATORIO = process.env.RELATORIO || CFG.nome;
 const CRS = (process.env.CRS || '11100,11200,11600,11800,11900,12000,12100,12200,12300,12500').split(',').map(x => x.trim());
 
@@ -322,8 +323,9 @@ async function aplicarFiltros(rel, ini, fim) {
   // espera sumir o "Carregando..." (relatórios grandes demoram), até 15 min
   const t0 = Date.now();
   while (Date.now() - t0 < 15 * 60000) {
-    const carregando = await f.getByText(/^Carregando\.\.\.$/).first().isVisible().catch(() => false);
-    if (!carregando) break;
+    if (await acharContador(rel)) break;
+    const erroTela = await f.getByText(/parâmetros obrigatórios|Não foi possível/i).first().isVisible().catch(() => false);
+    if (erroTela) throw new Error('O relatório exibiu erro/aviso em vez de dados (veja o print).');
     // mantém a sessão ativa (o Sankhya fecha a janela por inatividade)
     const n = Math.round((Date.now() - t0) / 10000);
     for (const pg of rel.context().pages()) await pg.mouse.move(200 + (n % 5) * 10, 300).catch(() => {});
@@ -334,8 +336,28 @@ async function aplicarFiltros(rel, ini, fim) {
   await print(rel, 'relatorio-gerado');
 }
 
+// Contador de registros da grade (ex.: "2919"), canto superior direito. Indica que o relatório carregou
+// e serve de referência para achar a seta ▾ do botão de exportar (fica logo à esquerda dele).
+async function acharContador(rel) {
+  for (const fr of rel.frames()) {
+    const cands = fr.locator('div, span, button, td').filter({ hasText: /^\s*\d+\s*$/ });
+    const n = Math.min(await cands.count().catch(() => 0), 200);
+    for (let i = 0; i < n; i++) {
+      const c = cands.nth(i);
+      const t = ((await c.innerText().catch(() => '')) || '').trim();
+      if (!/^\d+$/.test(t)) continue;
+      const b = await c.boundingBox().catch(() => null);
+      if (b && b.y < 130 && b.x > 1000 && b.width < 120 && b.height < 60) return { total: Number(t), box: b };
+    }
+  }
+  return null;
+}
+
 async function exportarPlanilha(rel, ini) {
-  await rel.mouse.click(1292, 100); // seta ▾ ao lado do botão de impressora
+  const cont = await acharContador(rel);
+  if (cont) await rel.mouse.click(cont.box.x - 15, cont.box.y + cont.box.height / 2); // seta ▾ do botão exportar
+  else await rel.mouse.click(1292, 100);
+  console.log('[export] registros na grade:', cont ? cont.total : '?');
   await rel.waitForTimeout(2500);
   await print(rel, 'menu-exportar');
   // Exportar como planilha -> baixa o arquivo
@@ -363,7 +385,7 @@ async function exportarPlanilha(rel, ini) {
   await print(rel, 'exportando');
   const d = await download;
   const [dd, mm, aaaa] = ini.split('/');
-  const sufixo = CFG.prefixo === 'maiores-clientes' ? `${aaaa}-${mm}` : new Date().toISOString().slice(0, 10);
+  const sufixo = CFG.prefixo === 'maiores-clientes' ? `${aaaa}-${mm}` : `empresa-${String(EMPRESAS_ATUAIS ? EMPRESAS_ATUAIS[0] : 'todas').padStart(2, '0')}`;
   const destino = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-${sufixo}${path.extname(d.suggestedFilename()) || '.xls'}`);
   await d.saveAs(destino);
   console.log('[download]', destino, '(original:', d.suggestedFilename() + ')');
@@ -424,10 +446,26 @@ async function historico(page, desde) {
     } else if (comando === 'estoque') {
       CFG = RELATORIOS.estoque;
       const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+      const ini = process.argv[3] || '01/01/2018', fim = process.argv[4] || hoje;
       await login(page);
       const rel = await abrirPelaPesquisa(page, CFG.nome);
-      await aplicarFiltros(rel, process.argv[3] || '01/01/2018', process.argv[4] || hoje);
-      await exportarPlanilha(rel, process.argv[3] || '01/01/2018');
+      const falhas = [];
+      for (const emp of EMPRESAS) {
+        const arq = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}.xls`);
+        if (fs.existsSync(arq) && !process.env.REFAZER) { console.log('[pula]', arq); continue; }
+        EMPRESAS_ATUAIS = [emp];
+        let ok = false;
+        for (let tent = 1; tent <= 2 && !ok; tent++) {
+          try {
+            console.log(`[empresa] ${emp} (${ini} a ${fim}) tentativa ${tent}`);
+            await aplicarFiltros(rel, ini, fim);
+            await exportarPlanilha(rel, ini);
+            ok = true;
+          } catch (e) { console.log('[falha]', emp, e.message); if (rel.isClosed()) throw e; }
+        }
+        if (!ok) falhas.push(emp);
+      }
+      if (falhas.length) { console.log('[falhas] empresas:', falhas.join(',')); process.exitCode = 2; }
     } else if (comando === 'historico') {
       await historico(page, process.argv[3]);
     } else if (comando === 'mes') {
