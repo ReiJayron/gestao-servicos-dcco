@@ -4,6 +4,7 @@
 //
 // Uso:
 //   node robo.js login        -> faz login e tira prints (passo a passo)
+//   node robo.js explorar [termo] -> login + pesquisa o termo e abre o Menu do Sistema (prints e vídeo)
 const { chromium } = require('playwright');
 const fs = require('fs');
 const path = require('path');
@@ -98,6 +99,59 @@ async function login(page) {
   console.log('[ok] Login feito:', page.url());
 }
 
+// Explora o Sankhya: pesquisa um termo no campo "Pesquisar" e abre o Menu do Sistema,
+// tirando prints e listando no console o que aparece (para descobrir o caminho do relatório).
+async function textoVisivel(page, filtro) {
+  const linhas = new Set();
+  for (const f of page.frames()) {
+    const t = await f.evaluate(() => document.body ? document.body.innerText : '').catch(() => '');
+    for (const l of t.split('\n')) {
+      const x = l.trim();
+      if (x && (!filtro || filtro.test(x))) linhas.add(x);
+    }
+  }
+  return [...linhas];
+}
+
+async function explorar(page, termo) {
+  await login(page);
+
+  // 1) Campo Pesquisar do topo
+  const busca = page.getByPlaceholder(/pesquisar/i).first();
+  await busca.click();
+  await page.waitForTimeout(1500);
+  await busca.pressSequentially(termo, { delay: 120 });
+  await page.waitForTimeout(5000);
+  await print(page, `pesquisa-${termo}`);
+  console.log(`[pesquisa "${termo}"]`);
+  for (const l of await textoVisivel(page, new RegExp(termo, 'i'))) console.log('   -', l);
+  await page.keyboard.press('Escape').catch(() => {});
+  await page.waitForTimeout(1500);
+
+  // 2) Menu do Sistema (ícone ☰ no canto superior esquerdo)
+  await page.mouse.move(20, 20);
+  await page.mouse.click(20, 20);
+  await page.waitForTimeout(6000);
+  await print(page, 'menu-do-sistema');
+  for (const grupo of (process.env.GRUPOS || 'Relatórios Personalizados,Comercial').split(',')) {
+    const antes = new Set(await textoVisivel(page));
+    let alvo = null;
+    for (const f of page.frames()) {
+      const l = f.getByText(grupo.trim(), { exact: true }).first();
+      if (await l.count().catch(() => 0)) { alvo = l; break; }
+    }
+    if (!alvo) { console.log(`[menu] grupo não encontrado: ${grupo}`); continue; }
+    await alvo.click().catch(() => {});
+    await page.waitForTimeout(3000);
+    await print(page, 'menu-' + grupo.trim().toLowerCase().replace(/[^a-z0-9]+/gi, '-'));
+    console.log(`[menu > ${grupo.trim()}]`);
+    for (const l of await textoVisivel(page)) if (!antes.has(l)) console.log('   -', l);
+  }
+  if (process.env.DEBUG) for (const f of page.frames()) console.log('[frame]', f.name(), f.url().slice(0, 150));
+  console.log('[menu do sistema]');
+  for (const l of (await textoVisivel(page)).slice(0, 120)) console.log('   -', l);
+}
+
 (async () => {
   const comando = process.argv[2] || 'login';
   if (!process.env.SANKHYA_USUARIO || !process.env.SANKHYA_SENHA) {
@@ -108,6 +162,8 @@ async function login(page) {
   try {
     if (comando === 'login') {
       await login(page);
+    } else if (comando === 'explorar') {
+      await explorar(page, process.argv[3] || 'cliente');
     } else {
       throw new Error(`Comando desconhecido: ${comando}`);
     }
