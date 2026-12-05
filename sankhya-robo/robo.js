@@ -354,6 +354,8 @@ async function acharContador(rel) {
 }
 
 async function exportarPlanilha(rel, ini) {
+  const c0 = await acharContador(rel);
+  if (c0 && c0.total === 0) { console.log('[export] 0 registros — nada a exportar'); return null; }
   const cont = await acharContador(rel);
   if (cont) await rel.mouse.click(cont.box.x - 15, cont.box.y + cont.box.height / 2); // seta ▾ do botão exportar
   else await rel.mouse.click(1292, 100);
@@ -454,8 +456,8 @@ async function historico(page, desde) {
       const rel = await abrirPelaPesquisa(page, CFG.nome);
       const falhas = [];
       for (const emp of EMPRESAS) {
-        const arq = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}.xls`);
-        if (fs.existsSync(arq) && !process.env.REFAZER) { console.log('[pula]', arq); continue; }
+        const base = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}`);
+        if ((fs.existsSync(base + '.xlsx') || fs.existsSync(base + '.xls')) && !process.env.REFAZER) { console.log('[pula]', base); continue; }
         EMPRESAS_ATUAIS = [emp];
         let ok = false;
         for (let tent = 1; tent <= 2 && !ok; tent++) {
