@@ -10,6 +10,7 @@ const path = require('path');
 
 const URL_SANKHYA = process.env.SANKHYA_URL || 'https://sankhya.dcco.net.br/mge/system.jsp';
 const PASTA_PRINTS = process.env.PASTA_PRINTS || path.join(__dirname, 'saida', 'prints');
+const PASTA_VIDEOS = process.env.PASTA_VIDEOS || path.join(__dirname, 'saida', 'videos');
 const PASTA_DOWNLOADS = process.env.PASTA_DOWNLOADS || path.join(__dirname, 'saida', 'downloads');
 
 let etapa = 0;
@@ -24,6 +25,7 @@ async function print(page, nome) {
 async function abrirNavegador() {
   fs.mkdirSync(PASTA_PRINTS, { recursive: true });
   fs.mkdirSync(PASTA_DOWNLOADS, { recursive: true });
+  fs.mkdirSync(PASTA_VIDEOS, { recursive: true });
   const browser = await chromium.launch();
   const v = browser.version(); // mesma base Chromium do Edge
   const userAgent =
@@ -36,6 +38,7 @@ async function abrirNavegador() {
     locale: 'pt-BR',
     timezoneId: 'America/Sao_Paulo',
     acceptDownloads: true,
+    recordVideo: { dir: PASTA_VIDEOS, size: { width: 1366, height: 800 } },
   });
   const page = await context.newPage();
   return { browser, context, page };
@@ -101,7 +104,7 @@ async function login(page) {
     console.error('[erro] Faltam as variáveis SANKHYA_USUARIO e/ou SANKHYA_SENHA no ambiente.');
     process.exit(1);
   }
-  const { browser, page } = await abrirNavegador();
+  const { browser, context, page } = await abrirNavegador();
   try {
     if (comando === 'login') {
       await login(page);
@@ -113,6 +116,10 @@ async function login(page) {
     try { await print(page, 'erro'); } catch {}
     process.exitCode = 1;
   } finally {
+    // fecha o context antes do browser para o vídeo ser gravado
+    await context.close().catch(() => {});
+    const video = page.video();
+    if (video) console.log('[video]', await video.path().catch(() => '?'));
     await browser.close();
   }
 })();
