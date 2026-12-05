@@ -4,6 +4,8 @@
 //
 // Uso:
 //   node robo.js login        -> faz login e tira prints (passo a passo)
+//   node robo.js abrir "<nome>" -> login + abre a tela pelo Pesquisar e lista os filtros
+//   node robo.js mes 01/11/2026 30/11/2026 -> aplica filtros (empresas, CRs) e gera o relatório do período
 //   node robo.js explorar [termo] -> login + pesquisa o termo e abre o Menu do Sistema (prints e vídeo)
 const { chromium } = require('playwright');
 const fs = require('fs');
@@ -42,6 +44,12 @@ async function abrirNavegador() {
     recordVideo: { dir: PASTA_VIDEOS, size: { width: 1366, height: 800 } },
   });
   const page = await context.newPage();
+  if (process.env.DEBUG) {
+    page.on('console', m => { if (/error|warn/i.test(m.type())) console.log('[console]', m.type(), m.text().slice(0, 200)); });
+    page.on('pageerror', e => console.log('[pageerror]', e.message.slice(0, 200)));
+    page.on('requestfailed', r => console.log('[reqfail]', r.url().slice(0, 150), r.failure() && r.failure().errorText));
+    context.on('page', p => console.log('[nova janela]', p.url()));
+  }
   return { browser, context, page };
 }
 
@@ -152,6 +160,186 @@ async function explorar(page, termo) {
   for (const l of (await textoVisivel(page)).slice(0, 120)) console.log('   -', l);
 }
 
+// Abre uma tela/relatório pelo campo Pesquisar do topo e mostra o que aparece (filtros etc.)
+async function abrirPelaPesquisa(page, nome) {
+  const busca = page.getByPlaceholder(/pesquisar/i).first();
+  await busca.click();
+  await page.waitForTimeout(1500);
+  await busca.pressSequentially(nome, { delay: 80 });
+  await page.waitForTimeout(5000);
+  await print(page, 'pesquisa-relatorio');
+  let item = null;
+  for (const f of page.frames()) {
+    const l = f.getByText(nome, { exact: true }).first();
+    if (await l.count().catch(() => 0)) { item = l; break; }
+  }
+  if (!item) throw new Error(`Não achei "${nome}" na pesquisa.`);
+  // O Sankhya abre o relatório numa janela nova (tabContent.jsp)
+  const novaJanela = page.context().waitForEvent('page', { timeout: 30000 }).catch(() => null);
+  await item.click();
+  const rel = (await novaJanela) || page;
+  await rel.waitForLoadState('networkidle', { timeout: 90000 }).catch(() => {});
+  await rel.waitForTimeout(15000);
+  await print(rel, 'relatorio-aberto');
+  // Fecha mensagens de erro iniciais (o painel tenta rodar antes dos filtros)
+  for (const f of rel.frames()) {
+    const ok = f.getByRole('button', { name: /^ok$/i });
+    if (await ok.count().catch(() => 0)) await ok.first().click().catch(() => {});
+  }
+  await rel.waitForTimeout(3000);
+  // Abre o painel lateral esquerdo de filtros (setinha ▸)
+  await rel.mouse.click(10, 400);
+  await rel.waitForTimeout(5000);
+  await print(rel, 'filtros-lateral');
+  return rel;
+}
+
+async function listarCampos(page) {
+  for (const f of page.frames()) {
+    const campos = await f.evaluate(() => {
+      const vis = e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+      return [...document.querySelectorAll('input, select, textarea, button, [role=button], [role=checkbox], label')]
+        .filter(vis)
+        .map(e => `${e.tagName.toLowerCase()}${e.type ? '[' + e.type + ']' : ''} ${(e.getAttribute('aria-label') || e.placeholder || e.innerText || e.value || e.name || e.id || '').toString().trim().slice(0, 80)}`)
+        .filter(x => x.trim().length > 6);
+    }).catch(() => []);
+    if (campos.length) {
+      console.log(`[campos] frame ${f.name() || '-'} ${f.url().slice(0, 90)}`);
+      for (const c of campos.slice(0, 80)) console.log('   ·', c);
+    }
+  }
+}
+
+async function abrir(page, nome) {
+  await login(page);
+  const rel = await abrirPelaPesquisa(page, nome);
+  page = rel;
+  if (process.env.DEBUG) {
+    console.log('[pages]', page.context().pages().map(p => p.url()).join(' | '));
+    for (const f of page.frames()) console.log('[frame]', f.name(), f.url().slice(0, 200));
+    const html = await page.evaluate(() => {
+      const out = [];
+      document.querySelectorAll('*').forEach(e => {
+        const t = (e.childElementCount === 0 ? e.textContent : '').trim();
+        if (/carregando|por onde come|evolu/i.test(t)) {
+          const r = e.getBoundingClientRect();
+          out.push(`${e.tagName}.${e.className} vis=${r.width}x${r.height} txt=${t.slice(0, 40)} parent=${e.parentElement && e.parentElement.className}`);
+        }
+      });
+      return out;
+    });
+    html.forEach(h => console.log('[dom]', h));
+  }
+  console.log('[texto da tela]');
+  for (const l of (await textoVisivel(page)).slice(0, Number(process.env.MAXLINHAS || 150))) console.log('   -', l);
+  await listarCampos(page);
+}
+
+// ---------- Filtros do painel "Evolução Maiores Clientes por Período" ----------
+const EMPRESAS = (process.env.EMPRESAS || '1,2,3,4,5,6,7,8,9,11,16,17,18,19,50,51,52,53,54,55,56').split(',').map(x => x.trim());
+const RELATORIO = process.env.RELATORIO || 'Maiores Clientes por Período';
+const CRS = (process.env.CRS || '11100,11200,11600,11800,11900,12000,12100,12200,12300,12500').split(',').map(x => x.trim());
+
+function frameFiltros(rel) {
+  return rel.frames().find(f => /Dashboard\.html5/.test(f.url())) || rel.mainFrame();
+}
+
+// Marca exatamente os códigos pedidos numa seção (desmarca os demais). codigos = null -> marca tudo
+async function marcarSecao(f, secaoRe, codigos) {
+  const alvos = await f.evaluate(({ secaoSrc, codigos }) => {
+    const secaoRe = new RegExp(secaoSrc, 'i');
+    const headerRe = /^([A-Z] - .+|Grupo de Produto)$/;
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+    const caixas = [...document.querySelectorAll('input[type=checkbox]')];
+    let secao = '', n;
+    const res = [];
+    while ((n = walker.nextNode())) {
+      if (n.childElementCount === 0) {
+        const t = (n.textContent || '').replace(/\*/g, '').trim();
+        if (headerRe.test(t)) secao = t;
+      }
+      if (n.tagName === 'INPUT' && n.type === 'checkbox' && secaoRe.test(secao)) {
+        const linha = n.closest('tr, li, div');
+        const txt = ((linha && linha.innerText) || '').trim();
+        const m = txt.match(/^(\d+)\s*-/);
+        if (!m) continue; // caixa "marcar todos" do cabeçalho
+        const quer = codigos === null ? true : codigos.includes(m[1]);
+        if (quer !== n.checked) res.push({ idx: caixas.indexOf(n), cod: m[1], quer });
+      }
+    }
+    return res;
+  }, { secaoSrc: secaoRe.source, codigos });
+  const caixas = f.locator('input[type=checkbox]');
+  for (const a of alvos) await caixas.nth(a.idx).click({ force: true });
+  console.log(`[filtro] ${secaoRe.source}: ${alvos.length} caixas alteradas`);
+}
+
+async function preencherData(f, idx, valor) {
+  const indices = await f.evaluate(() => [...document.querySelectorAll('input[type=text]')]
+    .map((e, i) => (/^\d{2}\/\d{2}\/\d{4}$/.test(e.value) ? i : -1)).filter(i => i >= 0));
+  if (idx >= indices.length) return false;
+  const campo = f.locator('input[type=text]').nth(indices[idx]);
+  await campo.click({ clickCount: 3 });
+  await campo.fill(valor);
+  await campo.press('Tab');
+  return true;
+}
+
+async function aplicarFiltros(rel, ini, fim) {
+  const f = frameFiltros(rel);
+  // datas: campos com dd/mm/aaaa (início e fim do período)
+  await preencherData(f, 0, ini); await preencherData(f, 1, fim);
+  await marcarSecao(f, /Empresa/, EMPRESAS);
+  await marcarSecao(f, /Grupo de Produto/, null);
+  await marcarSecao(f, /Centro de Resultado/, CRS);
+  await print(rel, 'filtros-preenchidos');
+  await f.getByRole('button', { name: /atualizar/i }).click();
+  await rel.waitForLoadState('networkidle', { timeout: 120000 }).catch(() => {});
+  await rel.waitForTimeout(15000);
+  await print(rel, 'relatorio-gerado');
+}
+
+async function relatorioMes(page, ini, fim) {
+  await login(page);
+  const rel = await abrirPelaPesquisa(page, RELATORIO);
+  await aplicarFiltros(rel, ini, fim);
+  // Mostra as opções do botão de impressão/exportação (seta ao lado da impressora)
+  const f = frameFiltros(rel);
+  const antes = new Set(await textoVisivel(rel));
+  await rel.mouse.click(1292, 100); // seta ▾ ao lado do botão de impressora
+  await rel.waitForTimeout(2500);
+  await print(rel, 'menu-exportar');
+  // Exportar como planilha -> baixa o arquivo
+  const ctx = rel.context();
+  const download = new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error('Download da planilha não chegou em 120s')), 120000);
+    const ouvir = pg => pg.on('download', d => { clearTimeout(t); resolve(d); });
+    ctx.pages().forEach(ouvir);
+    ctx.on('page', pg => { console.log('[export] janela nova:', pg.url().slice(0, 120)); ouvir(pg); });
+  });
+  const logResp = r => {
+    const h = r.headers();
+    if (/excel|spreadsheet|octet|attachment|csv/i.test((h['content-type'] || '') + (h['content-disposition'] || '')))
+      console.log('[export] resposta:', r.status(), r.url().slice(0, 140), h['content-type'], h['content-disposition'] || '');
+  };
+  ctx.on('response', logResp);
+  let item = null;
+  for (const fr of rel.frames()) {
+    const l = fr.getByText(/exportar como planilha/i).first();
+    if (await l.count().catch(() => 0)) { item = l; break; }
+  }
+  if (!item) throw new Error('Opção "Exportar como planilha" não encontrada.');
+  await item.click();
+  await rel.waitForTimeout(3000);
+  await print(rel, 'exportando');
+  const d = await download;
+  const [dd, mm, aaaa] = ini.split('/');
+  const destino = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}${path.extname(d.suggestedFilename()) || '.xls'}`);
+  await d.saveAs(destino);
+  console.log('[download]', destino, '(original:', d.suggestedFilename() + ')');
+  return rel;
+}
+
 (async () => {
   const comando = process.argv[2] || 'login';
   if (!process.env.SANKHYA_USUARIO || !process.env.SANKHYA_SENHA) {
@@ -162,6 +350,10 @@ async function explorar(page, termo) {
   try {
     if (comando === 'login') {
       await login(page);
+    } else if (comando === 'mes') {
+      await relatorioMes(page, process.argv[3] || '01/11/2026', process.argv[4] || '30/11/2026');
+    } else if (comando === 'abrir') {
+      await abrir(page, process.argv[3] || 'Evolução Maiores Clientes por Período');
     } else if (comando === 'explorar') {
       await explorar(page, process.argv[3] || 'cliente');
     } else {
