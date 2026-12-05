@@ -180,6 +180,15 @@ async function abrirPelaPesquisa(page, nome) {
   const novaJanela = page.context().waitForEvent('page', { timeout: 30000 }).catch(() => null);
   await item.click();
   const rel = (await novaJanela) || page;
+  if (process.env.DEBUG) {
+    rel.on('requestfailed', r => console.log('[rel reqfail]', r.url().slice(0, 140), r.failure() && r.failure().errorText));
+    rel.on('pageerror', e => console.log('[rel pageerror]', e.message.slice(0, 200)));
+    rel.on('console', m => { if (m.type() === 'error') console.log('[rel console]', m.text().slice(0, 200)); });
+    rel.on('response', r => { if (r.status() >= 400) console.log('[rel http]', r.status(), r.url().slice(0, 140)); });
+  }
+  rel.on('crash', () => console.log('[relatório] a janela do relatório travou (crash)'));
+  rel.on('close', () => console.log('[relatório] a janela do relatório foi fechada', new Date().toISOString()));
+  rel.context().on('page', pg => console.log('[relatório] nova janela', new Date().toISOString(), pg.url().slice(0, 150)));
   await rel.waitForLoadState('networkidle', { timeout: 90000 }).catch(() => {});
   await rel.waitForTimeout(15000);
   await print(rel, 'relatorio-aberto');
@@ -306,6 +315,7 @@ async function aplicarFiltros(rel, ini, fim) {
   await preencherData(f, 0, ini); await preencherData(f, 1, fim);
   for (const [re, cods] of CFG.secoes()) await marcarSecao(f, re, cods);
   await print(rel, 'filtros-preenchidos');
+  console.log('[relatório] clicando Atualizar', new Date().toISOString());
   await f.getByRole('button', { name: /atualizar/i }).click();
   await rel.waitForLoadState('networkidle', { timeout: 120000 }).catch(() => {});
   await rel.waitForTimeout(15000);
@@ -314,6 +324,10 @@ async function aplicarFiltros(rel, ini, fim) {
   while (Date.now() - t0 < 15 * 60000) {
     const carregando = await f.getByText(/^Carregando\.\.\.$/).first().isVisible().catch(() => false);
     if (!carregando) break;
+    // mantém a sessão ativa (o Sankhya fecha a janela por inatividade)
+    const n = Math.round((Date.now() - t0) / 10000);
+    for (const pg of rel.context().pages()) await pg.mouse.move(200 + (n % 5) * 10, 300).catch(() => {});
+    if (n % 12 === 0) await print(rel, `carregando-${n / 6}min`).catch(() => {});
     await rel.waitForTimeout(10000);
   }
   console.log(`[relatório] carregado em ${Math.round((Date.now() - t0) / 1000) + 15}s`);
