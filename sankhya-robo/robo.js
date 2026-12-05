@@ -7,6 +7,7 @@
 //   node robo.js abrir "<nome>" -> login + abre a tela pelo Pesquisar e lista os filtros
 //   node robo.js mes 01/11/2026 30/11/2026 -> aplica filtros (empresas, CRs) e gera o relatório do período
 //   node robo.js historico [MM/AAAA] -> baixa mês a mês desde MM/AAAA (padrão 01/2024) até o mês atual
+//   node robo.js estoque [ini] [fim] -> Posição de Estoque (padrão 01/01/2018 até hoje), mesmas empresas
 //   node robo.js explorar [termo] -> login + pesquisa o termo e abre o Menu do Sistema (prints e vídeo)
 const { chromium } = require('playwright');
 const fs = require('fs');
@@ -238,7 +239,18 @@ async function abrir(page, nome) {
 
 // ---------- Filtros do painel "Evolução Maiores Clientes por Período" ----------
 const EMPRESAS = (process.env.EMPRESAS || '1,2,3,4,5,6,7,8,9,11,16,17,18,19,50,51,52,53,54,55,56').split(',').map(x => x.trim());
-const RELATORIO = process.env.RELATORIO || 'Maiores Clientes por Período';
+const RELATORIOS = {
+  clientes: {
+    nome: 'Maiores Clientes por Período', prefixo: 'maiores-clientes',
+    secoes: () => [[/Empresa/, EMPRESAS], [/Grupo de Produto/, null], [/Centro de Resultado/, CRS]],
+  },
+  estoque: {
+    nome: 'Posição de Estoque', prefixo: 'posicao-estoque',
+    secoes: () => [[/Empresa/, EMPRESAS]],
+  },
+};
+let CFG = RELATORIOS.clientes;
+const RELATORIO = process.env.RELATORIO || CFG.nome;
 const CRS = (process.env.CRS || '11100,11200,11600,11800,11900,12000,12100,12200,12300,12500').split(',').map(x => x.trim());
 
 function frameFiltros(rel) {
@@ -278,8 +290,8 @@ async function marcarSecao(f, secaoRe, codigos) {
 async function preencherData(f, idx, valor) {
   const indices = await f.evaluate(() => [...document.querySelectorAll('input[type=text]')]
     .map((e, i) => (/^\d{2}\/\d{2}\/\d{4}$/.test(e.value) ? i : -1)).filter(i => i >= 0));
-  if (idx >= indices.length) return false;
-  const campo = f.locator('input[type=text]').nth(indices[idx]);
+  const alvo = indices.length >= 2 ? indices[idx] : idx; // campos vazios: período = 2 primeiros campos de texto
+  const campo = f.locator('input[type=text]').nth(alvo);
   await campo.click({ clickCount: 3 });
   await campo.fill(valor);
   await campo.press('Tab');
@@ -292,13 +304,19 @@ async function aplicarFiltros(rel, ini, fim) {
   if (!painelAberto) { await rel.mouse.click(10, 400); await rel.waitForTimeout(3000); }
   // datas: campos com dd/mm/aaaa (início e fim do período)
   await preencherData(f, 0, ini); await preencherData(f, 1, fim);
-  await marcarSecao(f, /Empresa/, EMPRESAS);
-  await marcarSecao(f, /Grupo de Produto/, null);
-  await marcarSecao(f, /Centro de Resultado/, CRS);
+  for (const [re, cods] of CFG.secoes()) await marcarSecao(f, re, cods);
   await print(rel, 'filtros-preenchidos');
   await f.getByRole('button', { name: /atualizar/i }).click();
   await rel.waitForLoadState('networkidle', { timeout: 120000 }).catch(() => {});
   await rel.waitForTimeout(15000);
+  // espera sumir o "Carregando..." (relatórios grandes demoram), até 15 min
+  const t0 = Date.now();
+  while (Date.now() - t0 < 15 * 60000) {
+    const carregando = await f.getByText(/^Carregando\.\.\.$/).first().isVisible().catch(() => false);
+    if (!carregando) break;
+    await rel.waitForTimeout(10000);
+  }
+  console.log(`[relatório] carregado em ${Math.round((Date.now() - t0) / 1000) + 15}s`);
   await print(rel, 'relatorio-gerado');
 }
 
@@ -331,7 +349,8 @@ async function exportarPlanilha(rel, ini) {
   await print(rel, 'exportando');
   const d = await download;
   const [dd, mm, aaaa] = ini.split('/');
-  const destino = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}${path.extname(d.suggestedFilename()) || '.xls'}`);
+  const sufixo = CFG.prefixo === 'maiores-clientes' ? `${aaaa}-${mm}` : new Date().toISOString().slice(0, 10);
+  const destino = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-${sufixo}${path.extname(d.suggestedFilename()) || '.xls'}`);
   await d.saveAs(destino);
   console.log('[download]', destino, '(original:', d.suggestedFilename() + ')');
   ctx.off('response', logResp);
@@ -388,6 +407,13 @@ async function historico(page, desde) {
   try {
     if (comando === 'login') {
       await login(page);
+    } else if (comando === 'estoque') {
+      CFG = RELATORIOS.estoque;
+      const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
+      await login(page);
+      const rel = await abrirPelaPesquisa(page, CFG.nome);
+      await aplicarFiltros(rel, process.argv[3] || '01/01/2018', process.argv[4] || hoje);
+      await exportarPlanilha(rel, process.argv[3] || '01/01/2018');
     } else if (comando === 'historico') {
       await historico(page, process.argv[3]);
     } else if (comando === 'mes') {
