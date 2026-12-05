@@ -1,7 +1,8 @@
 """Junta as planilhas mensais baixadas do Sankhya (Maiores Clientes por Período)
 numa base única, com uma aba de evolução mensal por cliente.
 
-Uso: python3 consolidar.py [pasta_downloads] [saida.xlsx]
+Uso: python3 consolidar.py [pasta_downloads] [saida.xlsx] [base_existente.xlsx]
+Com base_existente: mantém os meses dela e substitui só os meses baixados agora.
 """
 import glob
 import os
@@ -13,6 +14,7 @@ import pandas as pd
 AQUI = os.path.dirname(os.path.abspath(__file__))
 PASTA = sys.argv[1] if len(sys.argv) > 1 else os.path.join(AQUI, 'saida', 'downloads')
 SAIDA = sys.argv[2] if len(sys.argv) > 2 else os.path.join(AQUI, 'saida', 'CLIENTES - Base Mensal Sankhya.xlsx')
+BASE_EXISTENTE = sys.argv[3] if len(sys.argv) > 3 else None
 
 
 def ler_mes(arq):
@@ -34,6 +36,12 @@ def main():
     if not arquivos:
         sys.exit(f'Nenhuma planilha em {PASTA}')
     base = pd.concat([ler_mes(a) for a in arquivos], ignore_index=True)
+    if BASE_EXISTENTE:
+        antiga = pd.read_excel(BASE_EXISTENTE, sheet_name='Base', dtype={'Mês': str, 'CPF/CNPJ': str})
+        antiga = antiga[~antiga['Mês'].isin(base['Mês'].unique())]
+        print(f'base existente: {antiga["Mês"].nunique()} meses mantidos; substituídos: {sorted(base["Mês"].unique())}')
+        base = pd.concat([antiga, base], ignore_index=True)
+    base = base.sort_values(['Mês', 'Valor Acumulado'], ascending=[True, False], kind='stable')
     for c in ('Cód. Parc.', 'Cód. Cidade', 'Cód. Atividade'):
         base[c] = pd.to_numeric(base[c], errors='coerce').astype('Int64')
 
