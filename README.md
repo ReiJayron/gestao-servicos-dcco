@@ -1,9 +1,9 @@
 # gestao-servicos-dcco
 
-## Pesquisa de satisfação pública (`pesquisa/`)
+## Pesquisa de satisfação pública (`avaliacao/`)
 
 Página aberta, sem login, para o cliente avaliar o atendimento da DCCO.
-Publicada pelo GitHub Pages em `https://reijayron.github.io/gestao-servicos-dcco/pesquisa/`.
+Publicada pelo GitHub Pages em `https://reijayron.github.io/gestao-servicos-dcco/avaliacao/`.
 
 Parâmetros opcionais do link (todos editáveis pelo cliente quando aparecem na tela):
 
