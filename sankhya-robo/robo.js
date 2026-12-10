@@ -547,8 +547,64 @@ function marcarTempo(rotulo, desde) {
       await rel.waitForTimeout(Number(process.env.ESPERA || 30) * 1000);
       const novas = ctx.pages().filter(p => !antes.has(p));
       console.log('[agenda] janelas novas:', novas.length, novas.map(p => p.url()));
-      const alvo = novas[novas.length - 1] || rel;
-      await despejar(alvo, 'agenda-1-externo');
+      let ext = novas[novas.length - 1];
+      if (!ext || ext.url().startsWith('chrome-error')) {
+        await print(ext || rel, 'agenda-erro-externo').catch(() => {});
+        throw new Error('o Acesso Externo não abriu (endereço HTTP por IP fora do alcance desta rede)');
+      }
+      await ext.waitForLoadState('domcontentloaded').catch(() => {});
+      await print(ext, 'agenda-2-login-externo');
+
+      // 2º login ("DCCO - Entrar no sistema"): mesmo usuário/senha do Sankhya
+      const senha = ext.locator('input[type=password]').first();
+      if (await senha.isVisible({ timeout: 30000 }).catch(() => false)) {
+        const usuario = ext.locator('input:not([type=password]):not([type=checkbox]):not([type=hidden])').first();
+        await usuario.fill(process.env.SANKHYA_USUARIO);
+        await senha.fill(process.env.SANKHYA_SENHA);
+        await ext.getByRole('button', { name: /login|entrar/i }).first().click();
+        console.log('[agenda] 2º login enviado');
+      }
+
+      // tela de cards > "Agenda de Serviço" (pode abrir na mesma aba ou numa nova)
+      if (!await esperarTexto(ext, /Agenda de Servi[cç]o/i, 120)) throw new Error('cards da agenda não apareceram');
+      await print(ext, 'agenda-3-cards');
+      const antes2 = new Set(ctx.pages());
+      await clicarTexto(ext, /^Agenda de Servi[cç]os?$/i);
+      await ext.waitForTimeout(5000);
+      ext = ctx.pages().filter(p => !antes2.has(p)).pop() || ext;
+
+      // menu superior > AGENDAMENTO
+      if (!await esperarTexto(ext, /^Agendamento$/i, 120)) throw new Error('menu Agendamento não apareceu');
+      await clicarTexto(ext, /^Agendamento$/i);
+      await esperarTexto(ext, /GERENCIAMENTO DE AGENDA/i, 120);
+      await ext.waitForTimeout(5000);
+      await print(ext, 'agenda-4-agendamento');
+
+      // botão verde Excel (se igual ao anterior: Atualizar e baixar de novo)
+      const baixar = async (nome) => {
+        const [d] = await Promise.all([
+          ctx.waitForEvent('download', { timeout: 180000 }),
+          clicarTexto(ext, /^\s*Excel\s*$/i),
+        ]);
+        const ext2 = path.extname(d.suggestedFilename()) || '.xlsx';
+        const destino = path.join(PASTA_DOWNLOADS, nome + ext2);
+        await d.saveAs(destino);
+        console.log('[agenda] baixado:', d.suggestedFilename(), '->', destino, fs.statSync(destino).size, 'bytes');
+        return destino;
+      };
+      const crypto = require('crypto');
+      const hash = f => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+      let arq = await baixar('agenda-recursos');
+      const anterior = process.env.AGENDA_ANTERIOR;
+      if (anterior && fs.existsSync(anterior) && hash(anterior) === hash(arq)) {
+        console.log('[agenda] igual ao anterior: clicando Atualizar e baixando de novo');
+        await clicarTexto(ext, /^\s*Atualizar\s*$/i);
+        await ext.waitForTimeout(20000);
+        arq = await baixar('agenda-recursos-2');
+        if (hash(anterior) === hash(arq)) console.log('[agenda] SEM MUDANÇA');
+      }
+      console.log('[agenda] ARQUIVO', arq);
+      for (const p2 of ctx.pages()) if (p2 !== page) await p2.close().catch(() => {});
     } else if (comando === 'ver') {
       // explora uma tela: abre pela pesquisa, espera e mostra textos/frames (para mapear passos novos)
       await login(page);
