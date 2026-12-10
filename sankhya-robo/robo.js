@@ -123,6 +123,37 @@ async function textoVisivel(page, filtro) {
   return [...linhas];
 }
 
+// clica no primeiro elemento visível (em qualquer frame) cujo texto bate com a regex; devolve true/false
+async function clicarTexto(page, re, opts = {}) {
+  for (const f of page.frames()) {
+    const loc = f.getByText(re, { exact: false });
+    const n = await loc.count().catch(() => 0);
+    for (let i = 0; i < n; i++) {
+      const el = loc.nth(i);
+      if (await el.isVisible().catch(() => false)) {
+        await el.click({ timeout: 10000, ...opts }).catch(e => { throw new Error(`clique em ${re}: ${e.message}`); });
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// espera um texto aparecer em qualquer frame da página
+async function esperarTexto(page, re, segundos = 120) {
+  for (let i = 0; i < segundos; i++) {
+    if ((await textoVisivel(page, re)).length) return true;
+    await page.waitForTimeout(1000);
+  }
+  return false;
+}
+
+async function despejar(page, nome, max = 80) {
+  await print(page, nome);
+  for (const f of page.frames()) console.log('[frame]', f.name(), f.url().slice(0, 140));
+  for (const l of (await textoVisivel(page)).slice(0, max)) console.log('   -', l);
+}
+
 async function explorar(page, termo) {
   await login(page);
 
@@ -498,6 +529,34 @@ function marcarTempo(rotulo, desde) {
       await historico(page, process.argv[3]);
     } else if (comando === 'mes') {
       await relatorioMes(page, process.argv[3] || '01/11/2026', process.argv[4] || '30/11/2026');
+    } else if (comando === 'agenda') {
+      // Agenda de Recurso Web > Acesso Externo Principal > Agenda de Serviços > AGENDAMENTO > Excel
+      await login(page);
+      const rel = await abrirPelaPesquisa(page, 'Agenda de Recurso Web');
+      if (!await esperarTexto(rel, /^Acesso Externo Principal$/, 120)) throw new Error('painel de acessos não apareceu');
+      const ctx = rel.context();
+      const antes = new Set(ctx.pages());
+      ctx.on('requestfailed', r => { if (r.isNavigationRequest()) console.log('[agenda] nav falhou:', r.url().slice(0, 250), r.failure()?.errorText); });
+      ctx.on('page', np => {
+        console.log('[agenda] popup url inicial:', np.url());
+        np.on('framenavigated', fr => console.log('[agenda] frame navegou:', fr.url().slice(0, 200)));
+        np.on('request', r => { if (r.isNavigationRequest()) console.log('[agenda] navega:', r.url().slice(0, 200)); });
+        np.on('requestfailed', r => console.log('[agenda] falhou:', r.url().slice(0, 200), r.failure()?.errorText));
+      });
+      await clicarTexto(rel, new RegExp(process.env.ACESSO || '^Acesso Externo Principal$'));
+      await rel.waitForTimeout(Number(process.env.ESPERA || 30) * 1000);
+      const novas = ctx.pages().filter(p => !antes.has(p));
+      console.log('[agenda] janelas novas:', novas.length, novas.map(p => p.url()));
+      const alvo = novas[novas.length - 1] || rel;
+      await despejar(alvo, 'agenda-1-externo');
+    } else if (comando === 'ver') {
+      // explora uma tela: abre pela pesquisa, espera e mostra textos/frames (para mapear passos novos)
+      await login(page);
+      const rel = await abrirPelaPesquisa(page, process.argv[3]);
+      await rel.waitForTimeout(Number(process.env.ESPERA || 45) * 1000);
+      await print(rel, 'tela-espera');
+      for (const f of rel.frames()) console.log('[frame]', f.name(), f.url().slice(0, 160));
+      for (const l of (await textoVisivel(rel)).slice(0, 120)) console.log('   -', l);
     } else if (comando === 'abrir') {
       await abrir(page, process.argv[3] || 'Evolução Maiores Clientes por Período');
     } else if (comando === 'explorar') {
