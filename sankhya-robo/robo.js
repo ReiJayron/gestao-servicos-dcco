@@ -106,7 +106,28 @@ async function login(page) {
     throw new Error('Login não concluído — veja o print "login-falhou".');
   }
   await print(page, 'tela-inicial');
+  await fecharAvisos(page);
   console.log('[ok] Login feito:', page.url());
+}
+
+// Fecha avisos que aparecem por cima da tela inicial (ex.: "Problemas na licença de uso do sistema")
+async function fecharAvisos(page) {
+  for (let i = 0; i < 3; i++) {
+    let fechou = false;
+    for (const f of page.frames()) {
+      const aviso = f.getByText(/Problemas na licença|Atenção|Aviso/i).first();
+      if (!await aviso.isVisible().catch(() => false)) continue;
+      const txt = (await aviso.textContent().catch(() => '') || '').trim();
+      const ok = f.getByRole('button', { name: /^\s*(ok|fechar)\s*$/i }).first();
+      if (await ok.isVisible().catch(() => false)) {
+        await ok.click().catch(() => {});
+        console.log('[aviso fechado]', txt.slice(0, 80));
+        fechou = true;
+      }
+    }
+    if (!fechou) break;
+    await page.waitForTimeout(1500);
+  }
 }
 
 // Explora o Sankhya: pesquisa um termo no campo "Pesquisar" e abre o Menu do Sistema,
@@ -343,6 +364,13 @@ async function aplicarFiltros(rel, ini, fim) {
   const f = frameFiltros(rel);
   const painelAberto = await f.getByRole('button', { name: /atualizar/i }).isVisible().catch(() => false);
   if (!painelAberto) { await rel.mouse.click(10, 400); await rel.waitForTimeout(3000); }
+  // espera os campos de filtro carregarem (às vezes o painel fica em "Aguarde..." por 1–2 min)
+  for (let i = 0; i < 180; i++) {
+    const pronto = await f.getByText(/Empresa/).first().isVisible().catch(() => false);
+    if (pronto) break;
+    if (i % 30 === 29) console.log(`[filtros] ainda carregando (${i + 1}s)`);
+    await rel.waitForTimeout(1000);
+  }
   // datas: campos com dd/mm/aaaa (início e fim do período)
   await preencherData(f, 0, ini); await preencherData(f, 1, fim);
   for (const [re, cods] of CFG.secoes()) await marcarSecao(f, re, cods);
@@ -456,17 +484,30 @@ function mesesDesde(anoIni, mesIni) {
   return lista;
 }
 
-async function historico(page, desde) {
+// Retomada: um arquivo já baixado nesta rodada (menos de RETOMAR_HORAS, padrão 6h) não é baixado de novo,
+// mesmo com REFAZER=1. Assim, se o robô cair no meio, é só rodar o mesmo comando outra vez.
+function jaBaixado(...arqs) {
+  const horas = Number(process.env.RETOMAR_HORAS || 6);
+  for (const a of arqs) {
+    if (!fs.existsSync(a)) continue;
+    const idadeH = (Date.now() - fs.statSync(a).mtimeMs) / 3600000;
+    if (!process.env.REFAZER || idadeH < horas) return true;
+  }
+  return false;
+}
+
+async function historico(page, desde, logado = false) {
   const [mIni, aIni] = (desde || '01/2024').split('/').map(Number);
+  CFG = RELATORIOS.clientes;
   const t = Date.now();
-  await login(page);
-  const rel = await abrirPelaPesquisa(page, RELATORIO);
-  marcarTempo('login + abrir relatório', t);
+  if (!logado) await login(page);
+  const rel = await abrirPelaPesquisa(page, CFG.nome);
+  marcarTempo(logado ? 'abrir relatório clientes' : 'login + abrir relatório', t);
   const meses = mesesDesde(aIni, mIni);
   for (const [ini, fim] of meses) {
     const [, mm, aaaa] = ini.split('/');
     const arq = path.join(PASTA_DOWNLOADS, `maiores-clientes-${aaaa}-${mm}.xls`);
-    if (fs.existsSync(arq) && !process.env.REFAZER) { console.log('[pula]', arq); continue; }
+    if (jaBaixado(arq)) { console.log('[pula/já baixado]', arq); continue; }
     const tm = Date.now();
     for (let tent = 1; tent <= 2; tent++) {
       try {
@@ -478,6 +519,47 @@ async function historico(page, desde) {
     }
     marcarTempo(`mês ${mm}/${aaaa}`, tm);
   }
+  return rel;
+}
+
+// 1) Empresas sem estoque (3,4,7,19,54) ficam de fora; às segundas (ou ESTOQUE_TODAS=1) confere todas.
+const SEM_ESTOQUE = (process.env.SEM_ESTOQUE || '3,4,7,19,54').split(',').map(x => x.trim());
+function empresasEstoque() {
+  if (process.env.EMPRESAS) return EMPRESAS;
+  const dia = new Date().toLocaleDateString('en-US', { timeZone: 'America/Sao_Paulo', weekday: 'short' });
+  if (process.env.ESTOQUE_TODAS || dia === 'Mon') return EMPRESAS;
+  return EMPRESAS.filter(e => !SEM_ESTOQUE.includes(e));
+}
+
+async function estoque(page, ini, fim, logado = false) {
+  CFG = RELATORIOS.estoque;
+  const t = Date.now();
+  if (!logado) await login(page);
+  const rel = await abrirPelaPesquisa(page, CFG.nome);
+  marcarTempo(logado ? 'abrir relatório estoque' : 'login + abrir relatório', t);
+  const lista = empresasEstoque();
+  console.log('[estoque] empresas:', lista.join(','));
+  const falhas = [];
+  for (const emp of lista) {
+    const base = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}`);
+    if (jaBaixado(base + '.xlsx', base + '.xls')) { console.log('[pula/já baixado]', base); continue; }
+    EMPRESAS_ATUAIS = [emp];
+    let ok = false;
+    const te = Date.now();
+    for (let tent = 1; tent <= 2 && !ok; tent++) {
+      try {
+        console.log(`[empresa] ${emp} (${ini} a ${fim}) tentativa ${tent}`);
+        await aplicarFiltros(rel, ini, fim);
+        await exportarPlanilha(rel, ini);
+        ok = true;
+      } catch (e) { console.log('[falha]', emp, e.message); if (rel.isClosed()) throw e; }
+    }
+    if (!ok) falhas.push(emp);
+    marcarTempo(`empresa ${emp}`, te);
+  }
+  EMPRESAS_ATUAIS = null;
+  if (falhas.length) { console.log('[falhas] empresas:', falhas.join(',')); process.exitCode = 2; }
+  return rel;
 }
 
 const T0 = Date.now();
@@ -499,32 +581,29 @@ function marcarTempo(rotulo, desde) {
     if (comando === 'login') {
       await login(page);
     } else if (comando === 'estoque') {
-      CFG = RELATORIOS.estoque;
       const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
-      const ini = process.argv[3] || '01/01/2018', fim = process.argv[4] || hoje;
+      await estoque(page, process.argv[3] || '01/01/2018', process.argv[4] || hoje);
+    } else if (comando === 'diario') {
+      // 2) um login só: clientes (desde o mês informado) e depois estoque por empresa
+      const hoje = new Date().toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' });
       let t = Date.now();
       await login(page);
-      const rel = await abrirPelaPesquisa(page, CFG.nome);
-      marcarTempo('login + abrir relatório', t);
-      const falhas = [];
-      for (const emp of EMPRESAS) {
-        const base = path.join(PASTA_DOWNLOADS, `${CFG.prefixo}-empresa-${emp.padStart(2, '0')}`);
-        if ((fs.existsSync(base + '.xlsx') || fs.existsSync(base + '.xls')) && !process.env.REFAZER) { console.log('[pula]', base); continue; }
-        EMPRESAS_ATUAIS = [emp];
-        let ok = false;
-        const te = Date.now();
-        for (let tent = 1; tent <= 2 && !ok; tent++) {
-          try {
-            console.log(`[empresa] ${emp} (${ini} a ${fim}) tentativa ${tent}`);
-            await aplicarFiltros(rel, ini, fim);
-            await exportarPlanilha(rel, ini);
-            ok = true;
-          } catch (e) { console.log('[falha]', emp, e.message); if (rel.isClosed()) throw e; }
-        }
-        if (!ok) falhas.push(emp);
-        marcarTempo(`empresa ${emp}`, te);
+      marcarTempo('login', t);
+      t = Date.now();
+      try {
+        const relCli = await historico(page, process.argv[3], true);
+        await relCli.close().catch(() => {});
+        console.log('[diario] CLIENTES_OK');
+      } catch (e) {
+        console.log('[diario] CLIENTES_FALHOU', e.message);
+        process.exitCode = 3;
+        for (const p2 of page.context().pages()) if (p2 !== page) await p2.close().catch(() => {});
       }
-      if (falhas.length) { console.log('[falhas] empresas:', falhas.join(',')); process.exitCode = 2; }
+      marcarTempo('parte clientes', t);
+      t = Date.now();
+      await estoque(page, '01/01/2018', hoje, true);
+      console.log('[diario] ESTOQUE_OK');
+      marcarTempo('parte estoque', t);
     } else if (comando === 'historico') {
       await historico(page, process.argv[3]);
     } else if (comando === 'mes') {
